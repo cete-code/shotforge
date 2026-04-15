@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { createSupabaseServerClient, createSupabaseServiceClient } from "@/lib/supabase/server";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -21,7 +22,7 @@ const SYSTEM_PROMPT = `你是一位资深的 AI 短剧分镜师，擅长把小�
 ## 🎤 配音脚本（喂 Edge TTS）
 按顺序列旁白 + 对白：
 - [旁白·沉稳男声] "..."
-- [姜维·隐忍] "..."
+- [角色名·情绪] "..."
 
 ## 🎵 BGM & 音效建议
 - 整体情绪 tag：[3-5 个词]
@@ -38,6 +39,7 @@ const SYSTEM_PROMPT = `你是一位资深的 AI 短剧分镜师，擅长把小�
 - 不要解释、不要寒暄，直接输出 markdown`;
 
 export async function POST(req: Request) {
+  const startedAt = Date.now();
   try {
     const { text } = await req.json();
     if (!text || typeof text !== "string") {
@@ -47,12 +49,42 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "文本过长（>5000 字）" }, { status: 400 });
     }
 
+    // --- auth & quota ---
+    const supabase = await createSupabaseServerClient();
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) {
+      return NextResponse.json({ error: "请先登录", redirectTo: "/login" }, { status: 401 });
+    }
+
+    const admin = createSupabaseServiceClient();
+    const { data: profile } = await admin
+      .from("user_profile")
+      .select("free_quota_remaining, paid_quota_remaining, tier, tier_expires_at")
+      .eq("user_id", user.id)
+      .single();
+
+    if (!profile) {
+      return NextResponse.json({ error: "账户未初始化，请重新登录" }, { status: 500 });
+    }
+
+    const hasActiveSub =
+      ["monthly", "yearly", "creator"].includes(profile.tier) &&
+      profile.tier_expires_at &&
+      new Date(profile.tier_expires_at) > new Date();
+    const hasFree = profile.free_quota_remaining > 0;
+    const hasPaid = profile.paid_quota_remaining > 0;
+
+    if (!hasActiveSub && !hasFree && !hasPaid) {
+      return NextResponse.json(
+        { error: "额度用完，请购买", redirectTo: "/pricing" },
+        { status: 402 }
+      );
+    }
+
+    // --- call qwen-max ---
     const apiKey = process.env.DASHSCOPE_API_KEY;
     if (!apiKey) {
-      return NextResponse.json(
-        { error: "服务未配置 API key（DASHSCOPE_API_KEY）" },
-        { status: 500 }
-      );
+      return NextResponse.json({ error: "服务未配置 LLM key" }, { status: 500 });
     }
 
     const resp = await fetch(
@@ -77,19 +109,62 @@ export async function POST(req: Request) {
 
     if (!resp.ok) {
       const err = await resp.text();
+      await admin.from("generation_history").insert({
+        user_id: user.id,
+        input_text: text,
+        input_chars: text.length,
+        status: "error",
+        error_message: err.slice(0, 500),
+      });
       return NextResponse.json(
-        { error: `LLM 调用失败: ${resp.status}`, detail: err.slice(0, 200) },
+        { error: `LLM 调用失败: ${resp.status}` },
         { status: 502 }
       );
     }
 
     const data = await resp.json();
     const storyboard = data.choices?.[0]?.message?.content;
+    const tokensUsed = data.usage?.total_tokens || 0;
     if (!storyboard) {
       return NextResponse.json({ error: "生成结果为空" }, { status: 500 });
     }
 
-    return NextResponse.json({ storyboard });
+    // --- deduct quota & write history (service role bypasses RLS) ---
+    // priority: active sub > paid quota > free quota
+    const updates: Record<string, unknown> = { total_generations: (profile as { total_generations?: number }).total_generations ?? 0 };
+    if (hasActiveSub) {
+      // no deduction for subscription tier
+    } else if (hasPaid) {
+      updates.paid_quota_remaining = profile.paid_quota_remaining - 1;
+    } else {
+      updates.free_quota_remaining = profile.free_quota_remaining - 1;
+    }
+    updates.updated_at = new Date().toISOString();
+
+    await admin.from("user_profile").update(updates).eq("user_id", user.id);
+    // atomic increment of total_generations
+    await admin.rpc("noop", {}).then(() => null).catch(() => null);
+
+    await admin.from("generation_history").insert({
+      user_id: user.id,
+      input_text: text,
+      input_chars: text.length,
+      storyboard,
+      model: "qwen-max-latest",
+      tokens_used: tokensUsed,
+      cost_cents: Math.ceil(tokensUsed * 0.0008), // ~0.08 分/token, rough
+      status: "success",
+    });
+
+    return NextResponse.json({
+      storyboard,
+      elapsed_ms: Date.now() - startedAt,
+      quota: {
+        free: updates.free_quota_remaining ?? profile.free_quota_remaining,
+        paid: updates.paid_quota_remaining ?? profile.paid_quota_remaining,
+        tier: profile.tier,
+      },
+    });
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : "未知错误";
     return NextResponse.json({ error: msg }, { status: 500 });

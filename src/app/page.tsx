@@ -1,12 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+
+type Quota = { free: number; paid: number; tier: string };
 
 export default function Home() {
   const [text, setText] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [user, setUser] = useState<{ phone?: string; id: string } | null>(null);
+  const [quota, setQuota] = useState<Quota | null>(null);
+
+  useEffect(() => {
+    const sb = createSupabaseBrowserClient();
+    sb.auth.getUser().then(({ data }) => {
+      if (data.user) setUser({ id: data.user.id, phone: data.user.phone });
+    });
+  }, []);
+
+  async function logout() {
+    const sb = createSupabaseBrowserClient();
+    await sb.auth.signOut();
+    setUser(null);
+    setQuota(null);
+  }
 
   async function generate() {
     if (!text.trim()) {
@@ -27,8 +46,15 @@ export default function Home() {
         body: JSON.stringify({ text }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "生成失败");
+      if (!res.ok) {
+        if (data.redirectTo) {
+          window.location.href = data.redirectTo;
+          return;
+        }
+        throw new Error(data.error || "生成失败");
+      }
       setResult(data.storyboard);
+      if (data.quota) setQuota(data.quota);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "生成失败");
     } finally {
@@ -39,14 +65,36 @@ export default function Home() {
   return (
     <main className="min-h-screen bg-gradient-to-b from-slate-950 via-slate-900 to-slate-950 text-slate-100">
       <section className="max-w-5xl mx-auto px-6 pt-20 pb-12">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-amber-400 to-amber-600 flex items-center justify-center text-slate-900 font-bold text-xl">
-            S
+        <div className="flex items-center justify-between mb-6">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-amber-400 to-amber-600 flex items-center justify-center text-slate-900 font-bold text-xl">
+              S
+            </div>
+            <span className="text-xl font-semibold tracking-wide">ShotForge</span>
+            <span className="text-xs px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+              Beta
+            </span>
           </div>
-          <span className="text-xl font-semibold tracking-wide">ShotForge</span>
-          <span className="text-xs px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-            Beta
-          </span>
+          <div className="flex items-center gap-3 text-xs">
+            {user ? (
+              <>
+                {quota && (
+                  <span className="text-slate-400">
+                    免费 {quota.free} · 付费 {quota.paid}
+                    {quota.tier !== "free" ? ` · ${quota.tier}` : ""}
+                  </span>
+                )}
+                <span className="text-slate-500">{user.phone}</span>
+                <button onClick={logout} className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700">
+                  登出
+                </button>
+              </>
+            ) : (
+              <a href="/login" className="px-3 py-1 rounded bg-amber-500 text-slate-900 font-semibold hover:bg-amber-400">
+                登录 / 注册
+              </a>
+            )}
+          </div>
         </div>
         <h1 className="text-4xl md:text-5xl font-bold mb-4 leading-tight">
           一段小说文本，
